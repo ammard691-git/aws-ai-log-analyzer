@@ -1,0 +1,25 @@
+name: checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install test tools in a virtual environment
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet pytest cfn-lint
+
+      - name: Unit tests (redaction and demo app, no AWS needed)
+        run: .venv/bin/pytest -q tests
+
+      - name: Lint the SAM template
+        run: .venv/bin/cfn-lint template.yaml

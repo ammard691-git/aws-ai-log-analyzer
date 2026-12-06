@@ -1,0 +1,124 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AI AWS Log Analyzer - a demo app writes logs, a scheduled analyzer Lambda pulls
+  recent errors from CloudWatch Logs Insights, redacts sensitive data, asks Claude
+  to explain them, and emails the report via SNS.
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Email address that receives the analysis report
+  ApiKeyParameterName:
+    Type: String
+    Default: /log-analyzer/anthropic-api-key
+    Description: SSM Parameter Store SecureString holding the Anthropic API key
+  ClaudeModel:
+    Type: String
+    Default: claude-haiku-5-5
+    Description: Claude model used for the analysis
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures:
+      - x86_64
+    MemorySize: 256
+    Timeout: 60
+
+Resources:
+  # ---------- Demo app: writes realistic errors for the analyzer to read ----------
+  DemoAppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/log-analyzer-demo-app
+      RetentionInDays: 7
+
+  DemoAppFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: DemoAppLogGroup
+    Properties:
+      FunctionName: log-analyzer-demo-app
+      Description: Simulated order service that logs a mix of successes and errors
+      CodeUri: demo_app/
+      Handler: app.handler
+
+  # ---------- Email delivery ----------
+  ReportTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: log-analyzer-reports
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref NotificationEmail
+
+  # ---------- Analyzer ----------
+  AnalyzerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/log-analyzer
+      RetentionInDays: 7
+
+  AnalyzerFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: AnalyzerLogGroup
+    Properties:
+      FunctionName: log-analyzer
+      Description: Queries recent errors, redacts them, asks Claude for a report, emails it
+      CodeUri: analyzer/
+      Handler: app.handler
+      Timeout: 120
+      # ReservedConcurrentExecutions was removed: new accounts have a limit of 10,
+      # and AWS requires all 10 to stay unreserved (see Troubleshooting in README).
+      Environment:
+        Variables:
+          LOG_GROUP_NAME: !Ref DemoAppLogGroup
+          API_KEY_PARAM: !Ref ApiKeyParameterName
+          TOPIC_ARN: !Ref ReportTopic
+          CLAUDE_MODEL: !Ref ClaudeModel
+          LOOKBACK_HOURS: "24"
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            # Read-only access to the demo app's logs
+            - Effect: Allow
+              Action:
+                - logs:StartQuery
+              Resource: !GetAtt DemoAppLogGroup.Arn
+            - Effect: Allow
+              Action:
+                - logs:GetQueryResults
+              Resource: "*"
+            # Read the one parameter that holds the API key
+            - Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ApiKeyParameterName}
+            - Effect: Allow
+              Action:
+                - kms:Decrypt
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  kms:ViaService: !Sub ssm.${AWS::Region}.amazonaws.com
+        # Publish to this one topic only
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt ReportTopic.TopicName
+      Events:
+        DailySchedule:
+          Type: ScheduleV2
+          Properties:
+            # 03:00 UTC = 08:30 IST every day
+            ScheduleExpression: cron(0 3 * * ? *)
+            Description: Run the AI log analyzer once a day
+
+Outputs:
+  DemoAppFunctionName:
+    Description: Invoke this to generate test errors
+    Value: !Ref DemoAppFunction
+  AnalyzerFunctionName:
+    Description: Invoke this to produce a report
+    Value: !Ref AnalyzerFunction
+  ReportTopicArn:
+    Description: SNS topic that emails the reports
+    Value: !Ref ReportTopic

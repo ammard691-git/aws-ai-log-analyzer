@@ -1,0 +1,56 @@
+Report emailed by SNS on 21 October 2026, from a real run on AWS (ap-south-1).
+Input: 21 error and warning lines from three demo app runs.
+Model: claude-haiku-5-5. Tokens: 3,809 input, 3,003 output.
+Every IP, email, token and password was redacted before the logs were sent to Claude.
+
+Subject: Lambda error review for log-analyzer-demo-app (last 24 hours)
+
+1. Summary
+
+The 21 error and warning lines come from three function invocations, and all three show the same six failure patterns. Payment gateway timeouts and database connection refusals look most urgent, because they affect order processing and possibly every invocation. The invalid amount and missing customer_email errors are data or validation problems that retries will not fix. The logs cannot confirm whether the database and Redis failures share a root cause or whether the invocations ultimately failed.
+
+2. Error groups
+
+Payment gateway timeout (6 occurrences: orders 104 and 108, once in each invocation)
+Example: "Payment gateway timed out after 5000 ms (gateway=payments.example.com)"
+Likely root cause: The call to payments.example.com exceeds the 5000 ms limit. The logs do not show whether the gateway is slow, unreachable, or the timeout is set too low.
+Suggested fix: Check the gateway's health and latency over the same window. Review the client timeout and retry policy, and make sure retries are bounded and use backoff. Consider a dead-letter queue for orders that keep timing out.
+Severity: High
+
+Database connection refused (3 occurrences, one per invocation)
+Example: "Database connection refused: host=[REDACTED_IP] port=5432 user=app"
+Likely root cause: Not determinable from these logs. Possible causes include the database being down or restarting, a security group or network rule blocking the Lambda, or the connection pool being exhausted.
+Suggested fix: Check database availability, recent events, and current connection counts. Confirm that the Lambda's VPC subnets and security groups can reach port 5432. Also confirm the function's connection handling (for example, reuse across warm invocations).
+Severity: High
+
+Redis cache write failed, OOM (3 occurrences, one per invocation)
+Example: "Cache write failed: Redis at [REDACTED_IP]:6379 returned OOM command not allowed"
+Likely root cause: Redis has reached its maxmemory limit, and its eviction policy is probably set to noeviction, so writes are rejected.
+Suggested fix: Check Redis memory usage, maxmemory, and maxmemory-policy. Consider raising capacity, setting an eviction policy suited to cache data, and setting TTLs on cached keys. Decide whether a cache write failure should break the request at all.
+Severity: Medium (may be High if cache failures block order processing)
+
+Invalid amount, negative value (3 occurrences, order 102 in each invocation)
+Example: "Invalid amount -20.0 for order 102"
+Likely root cause: The order data contains a negative amount. Retrying will not succeed.
+Suggested fix: Validate order amounts upstream and reject or quarantine order 102 so it stops being reprocessed. Check where the negative value originates.
+Severity: Medium
+
+Missing customer_email field (3 occurrences, order 103 in each invocation)
+Example: KeyError: 'customer_email'
+Likely root cause: The order record lacks the customer_email field. Retrying will not succeed.
+Suggested fix: Validate required fields before processing, use .get() with explicit handling, and quarantine the record. Check whether the upstream producer is omitting the field.
+Severity: Medium
+
+Retrying request warning with user email and token (3 occurrences)
+Example: "Retrying request for user [REDACTED_EMAIL] with token [REDACTED_KEY]"
+Likely root cause: The code logs user identifiers and auth tokens in plain text. Retries are happening, but the logs do not show their outcome.
+Suggested fix: Remove emails and tokens from log statements, or mask them before logging. Also check the database error line, which appears to log a user name and a password placeholder. Treat any credentials that may have been written to logs as exposed and rotate them if needed.
+Severity: Medium (security/compliance risk, not an availability problem)
+
+Notes and uncertainties: The same order IDs (102, 103, 104, 108) fail in every invocation, which suggests the same batch is being reprocessed. The logs do not show final invocation status, retry counts, or whether these are the complete set of events for the 24-hour window. Some ERROR timestamps are slightly out of order within an invocation, which is probably harmless logging order but is worth noting.
+
+3. Next steps
+
+1. Investigate availability of the payments gateway and the database (port 5432) first, since they block order processing. Check gateway latency, database reachability and connection counts, and the Lambda's VPC networking.
+2. Check Redis memory usage and eviction policy, and decide whether cache write failures should stop request processing.
+3. Stop the repeated reprocessing of bad orders 102 and 103 by validating input and sending them to a dead-letter queue. Then remove emails, tokens, and database credential fragments from log output, and rotate any credentials that may have been exposed.
